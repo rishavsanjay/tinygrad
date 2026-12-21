@@ -12,7 +12,7 @@ from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, grap
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
 
-from slopkernels.src import amd as _amd, amd_gguf as _gguf
+from slopkernels.src import adreno as _adreno, amd as _amd, amd_gguf as _gguf, gemma as _gemma
 
 _UIR_PM = PatternMatcher([
   (UPat(Ops.WHERE, dtype=dtypes.void, src=(UPat.var("c", dtype=dtypes.bool).logical_not(), UPat.var("t"), UPat.var("f"))),
@@ -361,6 +361,9 @@ def _b_indexer_topk() -> UOp:
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
+  "adreno_pack_f32": functools.partial(_adreno.maxpack, True), "adreno_pack_f16": functools.partial(_adreno.maxpack, False),
+  "gemma_gemm": _gemma.gemm, "gemma_scores": _gemma.scores, "gemma_attention": _gemma.attention,
+  "adreno_int4": functools.partial(_adreno.projection, True), "adreno_int8": functools.partial(_adreno.projection, False),
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
@@ -383,7 +386,7 @@ def _emit(name:str) -> str:
         u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
         u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
                           for i, b in enumerate(allocs)}, enter_calls=True)
-      cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False) + "\n").encode()))
+      cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False, compact=True) + "\n").encode()))
   if not dst.is_file() or (data:=dst.read_bytes()) != cached[1]:
     UIR_DIR.mkdir(parents=True, exist_ok=True)
     (tmp:=dst.with_suffix(f".{uuid.uuid4().hex}.tmp")).write_bytes(cached[1])

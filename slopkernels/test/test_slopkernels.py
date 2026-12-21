@@ -134,6 +134,18 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertIn("addrspace=TEMPLATE", uir)
       self.assertEqual((uir_dir / f"{name}.uir").read_text(encoding="utf-8").rstrip("\n"), uir)
 
+  def test_compact_uir_roundtrip(self):
+    from tinygrad.uop.uir import parse_uir, render_uir
+    p = UOp.param(0, dtypes.float32, (4,))
+    i = UOp.range(4, 0)
+    u = p.index(i).store(UOp.const(1.0)).end(i)
+    default, compact = render_uir(u, color=False), render_uir(u, color=False, compact=True)
+    self.assertTrue(all(ln.startswith(f"%{idx} = ") for idx, ln in enumerate(default.splitlines())))
+    self.assertTrue(all(ln.startswith(f"%{idx}=") and not ln.startswith(f"%{idx}= ") for idx, ln in enumerate(compact.splitlines())))
+    self.assertIs(parse_uir(default), parse_uir(compact))
+    self.assertLess(len(compact), len(default))
+    self.assertEqual(render_uir(UOp.const(1), color=False, compact=True), "%0=1")
+
   def test_exact_gemv_gemm_moe(self):
     dev, tgt = self._require_amd()
     rng, arch = np.random.default_rng(23), ("cdna" if tgt[0] == 9 else "rdna4" if tgt[0] == 12 else "rdna3")
