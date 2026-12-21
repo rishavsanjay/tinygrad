@@ -82,10 +82,15 @@ def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
 # get dictionary of all possible actions
 def get_kernel_actions(s:Scheduler, include_0=True, max_up:int|None=None) -> dict[int, Scheduler]:
   acted, max_up, max_lcl = {0:s} if include_0 else {}, getenv("BEAM_UPCAST_MAX", 256) if max_up is None else max_up, getenv("BEAM_LOCAL_MAX", 1024)
-  for i,a in enumerate(actions):
+  kernel_actions = actions
+  if s.ren.target.device == "QCOM" and s.ren.target.arch.startswith("a8"):
+    # Gen8 group reductions via early preamble shared-memory offset tables (shps/getone/stc) can wedge KGSL contexts.
+    kernel_actions = [a for a in actions if not (a.op is OptOps.SPLIT and isinstance(a.arg, tuple) and len(a.arg) == 3
+                                                  and a.arg[1] is AxisType.LOCAL and a.arg[2])]
+  for i,a in enumerate(kernel_actions):
     if a.axis is not None and a.op is not OptOps.TC:
       if (a.axis >= s.shape_len) or (a.op is OptOps.SPLIT and isinstance(arg:=a.arg, tuple) and s.full_shape[a.axis] == arg[0]
-                                     and replace(a, arg=(0,)+arg[1:]) in actions): continue
+                                     and replace(a, arg=(0,)+arg[1:]) in kernel_actions): continue
     s2 = s.copy()
     try:
       s2.apply_opt(a)

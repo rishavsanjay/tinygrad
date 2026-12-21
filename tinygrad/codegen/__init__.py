@@ -70,7 +70,16 @@ def expand_wmma(ctx:dict[tuple, int], u:UOp):
   wmma = u.replace(src=(contract_axis(u.src[0], in0), contract_axis(u.src[1], in1), u.src[2]), arg=(*u.arg[:3], None))
   return unroll_axis(wmma, out0, [sz for _,sz in u.arg[3][2]])
 
+# A scalar inline fmt intrinsic must be called once per lane introduced by UPCAST.
+def expand_native(ctx, u:UOp):
+  if not ctx or not u.arg.inline or not u.body.arg.fmt or u.dtype is dtypes.void or u._shape != () or not u.src[1:]: return None
+  if any(x._shape is None for x in u.src[1:]): return None
+  if not (shape:=_broadcast_shape(*(x.shape for x in u.src[1:]))) or len(shape) != len(ctx) or not all_int(shape) or prod(shape) == 0: return None
+  args = [x.expand(shape) for x in u.src[1:]]
+  return UOp.stack(*(u.replace(src=(u.body, *lane)) for lane in zip(*map(index_lanes, args), strict=True))).reshape(shape)
+
 expander = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="u"), expand_native),
   (UPat(Ops.REDUCE, name="r"), expand_reduce),
   (UPat(Ops.RANGE, name="r"),
    lambda ctx, r: UOp.const(tuple(range(r.vmax+1)), r.dtype) \

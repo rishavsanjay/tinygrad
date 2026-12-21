@@ -1,12 +1,13 @@
 from typing import Callable, Any
 from tinygrad.dtype import AddrSpace, DType, dtypes, truncate
 from tinygrad.helpers import DEBUG, OSX, unwrap, fromimport, Target, is_image_shape, round_up
-from tinygrad.renderer import Renderer
+from tinygrad.renderer import Renderer, with_storage
 from tinygrad.renderer.cstyle import CUDARenderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, range_str
 from tinygrad.runtime.autogen import mesa, libc
+from tinygrad.runtime.support.mesa_abi import MESA_VERSION
 from tinygrad.runtime.support.c import POINTER
-import base64, ctypes, struct, functools, inspect, itertools
+import base64, ctypes, struct, functools, inspect, itertools, json
 
 def g(s:str): return getattr(mesa, s)
 def nsrc(d:mesa.nir_def) -> mesa.nir_src: return mesa.nir_src(ssa=ctypes.pointer(d))
@@ -59,7 +60,9 @@ def nir_instr(nc=1, bs=lambda: None, intrins=None, srcs=None, has_def=True, df=N
     return wrapper
   return dec
 
-@nir_instr(nc=1, bs=lambda src: src.bit_size, exact=lambda b:b.exact, fp_fast_math=lambda b:b.fp_fast_math)
+@nir_instr(nc=1, bs=lambda src: src.bit_size,
+           **({"exact":lambda b:getattr(b, "exact"), "fp_fast_math":lambda b:getattr(b, "fp_fast_math")}
+              if MESA_VERSION == "25.2.7" else {"fp_math_ctrl":lambda b:getattr(b, "fp_math_ctrl")}))
 def nchannel(b:mesa.nir_builder, src:mesa.nir_def, c:int):
   alu_src = mesa.nir_alu_src(src=nsrc(src))
   alu_src.swizzle[0] = c
@@ -67,14 +70,16 @@ def nchannel(b:mesa.nir_builder, src:mesa.nir_def, c:int):
   ctypes.cast(mov.contents.src, ctypes.POINTER(mesa.nir_alu_src))[0] = alu_src
   return mov
 
-def nimm_set(imm:mesa.nir_def, x, dtype:DType):
-  instr = ctypes.cast(imm.parent_instr, ctypes.POINTER(mesa.nir_load_const_instr))
-  struct.pack_into(unwrap(dtype.fmt), (ctypes.c_ubyte * dtype.itemsize).from_address(ctypes.addressof(instr.contents.value)), 0, truncate[dtype](x))
+def nimm_set(instr:POINTER[mesa.nir_load_const_instr], x, dtype:DType):
+  value = (ctypes.c_ubyte * dtype.itemsize).from_address(ctypes.addressof(instr.contents.value))
+  struct.pack_into(unwrap(dtype.fmt), value, 0, truncate[dtype](x))
 
-@nir_instr(nc=1, bs=lambda dtype: dtype.bitsize)
-def nimm(b:mesa.nir_builder, x, dtype:DType) -> mesa.nir_def:
-  nimm_set((instr:=mesa.nir_load_const_instr_create(b.shader, 1, dtype.bitsize)).contents._def, x, dtype)
+def nimm_instr(b:mesa.nir_builder, x, dtype:DType) -> POINTER[mesa.nir_load_const_instr]:
+  instr = mesa.nir_load_const_instr_create(b.shader, 1, dtype.bitsize)
+  nimm_set(instr, x, dtype)
+  mesa.nir_builder_instr_insert(b, instr.contents.instr)
   return instr
+def nimm(b:mesa.nir_builder, x, dtype:DType) -> mesa.nir_def: return nimm_instr(b, x, dtype).contents._def
 @nir_instr(nc=1, bs=lambda dtype: dtype.bitsize)
 def nundef(b, dtype): return mesa.nir_undef_instr_create(b.shader, 1, dtype.bitsize)
 
@@ -122,6 +127,12 @@ class NIRRenderer(Renderer):
   extra_matcher = PatternMatcher([
     # from ptx
     (UPat.var('x', dtype=dtypes.bool)<UPat.var('y'), lambda x,y: (x^True)&y),
+    # a bool is one bit in NIR but a byte in memory, so every access to a bool buffer goes through a uint8 view of it
+    (UPat(Ops.LOAD, dtypes.bool, name="x"),
+     lambda x: x.replace(src=(with_storage(x.src[0], dtypes.uint8),)+((x.src[1].cast(dtypes.uint8),) if len(x.src)>=2 else ())
+      +x.src[2:]).cast(dtypes.bool)),
+    (UPat(Ops.STORE, src=(UPat(name="idx"), UPat(dtype=dtypes.bool)), name="x", allow_any_len=True),
+     lambda x,idx: x.replace(src=(with_storage(idx, dtypes.uint8), x.src[1].cast(dtypes.uint8))+x.src[2:])),
     # NIR requires shift amount to be 32 bit: https://docs.mesa3d.org/nir/alu.html#nir-alu-op-ishl
     (UPat((Ops.SHL, Ops.SHR), name="x"), lambda x: x.replace(src=(x.src[0], x.src[1].cast(dtypes.uint))) if x.src[1].dtype.bitsize != 32 else None),
     # OpConvertFToU is undefined if Result Type is not wide enough, cast through int32
@@ -173,7 +184,10 @@ class NIRRenderer(Renderer):
 
   def param(self, b:mesa.nir_builder, x, sz:int) -> mesa.nir_def: raise NotImplementedError("needs param")
   def prerender(self, uops:list[UOp]):
-    self.b = mesa.nir_builder_init_simple_shader(mesa.MESA_SHADER_COMPUTE, mesa.nir_shader_compiler_options.from_buffer_copy(self.nir_options), None)
+    # nir_shader_create stores this pointer instead of copying it, so keep the ctypes backing alive until render finishes.
+    self._nir_options = mesa.nir_shader_compiler_options.from_buffer_copy(self.nir_options)
+    self.b = mesa.nir_builder_init_simple_shader(mesa.MESA_SHADER_COMPUTE, self._nir_options, None)
+    self.skip_uops: set[UOp] = set()
   def postrender(self, uops:list[UOp]): pass
 
   def render(self, uops:list[UOp]):
@@ -185,7 +199,7 @@ class NIRRenderer(Renderer):
     ranges: list[mesa.nir_def|None] = []
 
     for u in uops:
-      if u.op in {Ops.NOOP, Ops.CONST} or (u.op is Ops.STACK and len(u.src) == 0): pass
+      if u.op in {Ops.NOOP, Ops.CONST, Ops.NATIVE} or (u.op is Ops.STACK and len(u.src) == 0) or u in self.skip_uops: pass
       elif u.op in {Ops.INDEX, Ops.SHRINK}:
         # INDEX on a register value picks the element, memory INDEX is handled in the LOAD/STORE patterns
         if u.src[0].op not in {Ops.PARAM, Ops.BUFFER, Ops.AFTER}: self.r[u] = nchannel(self.b, self.r[u.src[0]], u.src[1].src[0].val)
@@ -267,22 +281,88 @@ class LVPRenderer(NIRRenderer):
 
 def tovec(b, idx_y, idx_x): return nalu(b, "vec4", idx_x, idx_y, nundef(b, dtypes.int), nundef(b, dtypes.int))
 def nfloat(dtype): return mesa.nir_type_float16 if dtype == dtypes.half else mesa.nir_type_float32
+def _ir3_writable_images(uops:list[UOp]) -> set[UOp]:
+  return {u.src[0].src[0] for u in uops if u.op is Ops.STORE and u.src[0].op is Ops.INDEX and is_image_shape(u.src[0].src[0]._shape)}
 nstore_img = nir_instr(has_def=False, df=lambda img:img, num_components=lambda val:val.num_components,
   intrins=lambda dtype:{'IMAGE_DIM':mesa.GLSL_SAMPLER_DIM_2D, 'ACCESS':mesa.ACCESS_CAN_REORDER, 'SRC_TYPE':nfloat(dtype)},
   srcs=lambda b,img,idx_y,idx_x,val:[nsrc(x) for x in [img, tovec(b, idx_y, idx_x), nundef(b, dtypes.int), val, nimm(b, 0, dtypes.int)]])(
     lambda b,img,idx_y,idx_x,val,dtype:mesa.nir_intrinsic_instr_create(b.shader,g("nir_intrinsic_image_store")))
 
-_nload_img = nir_instr(intrins=lambda dtype:{'IMAGE_DIM':mesa.GLSL_SAMPLER_DIM_2D, 'ACCESS':mesa.ACCESS_CAN_REORDER, 'DEST_TYPE':nfloat(dtype)},
+_nload_img = nir_instr(intrins=lambda dtype,access:{'IMAGE_DIM':mesa.GLSL_SAMPLER_DIM_2D, 'ACCESS':access, 'DEST_TYPE':nfloat(dtype)},
   nc=4, bs=32, num_components=4,
   srcs=lambda b,img,idx_y,idx_x:[nsrc(x) for x in [img, tovec(b, idx_y, idx_x), nundef(b, dtypes.int), nimm(b, 0, dtypes.int)]])(
-      lambda b,img,idx_y,idx_x,dtype: mesa.nir_intrinsic_instr_create(b.shader, g("nir_intrinsic_image_load")))
+      lambda b,img,idx_y,idx_x,dtype,access: mesa.nir_intrinsic_instr_create(b.shader, g("nir_intrinsic_image_load")))
+
+@nir_instr(bs=32, num_components=1, intrins={'REDUCTION_OP':lambda:mesa.nir_op_fmax, 'CLUSTER_SIZE':0}, srcs=lambda val:[nsrc(val)])
+def nsubgroup_max(b, val): return mesa.nir_intrinsic_instr_create(b.shader, mesa.nir_intrinsic_reduce)
+
+def _is_ndot(u:UOp) -> bool:
+  return (u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt
+          and u.body.arg.code == 'dot_4x8packed_ss_int({0},{1})' and u.dtype == dtypes.int
+          and len(u.src) == 3 and all(s.dtype == dtypes.int and s._shape == () for s in u.src[1:]))
+
+def _ndot_plan(uops:list[UOp]) -> tuple[dict[UOp, tuple[list[tuple[UOp, UOp]], UOp|None]], set[UOp]]:
+  users: dict[UOp, int] = {}
+  for u in uops:
+    for s in u.src: users[s] = users.get(s, 0) + 1
+  chains: dict[UOp, tuple[list[tuple[UOp, UOp]], UOp|None]] = {}
+  skip: set[UOp] = set()
+  for u in uops:
+    if _is_ndot(u): chains[u] = ([u.src[1:]], None) # type: ignore[list-item]
+    elif u.op is Ops.ADD and u.dtype == dtypes.int:
+      dots: list[tuple[UOp, UOp]] = []
+      rest: list[UOp] = []
+      for s in u.src:
+        if users.get(s, 0) == 1 and (sub:=chains.get(s)) is not None:
+          dots.extend(sub[0])
+          if sub[1] is not None: rest.append(sub[1])
+        else: rest.append(s)
+        if len(rest) > 1: break
+      if dots and len(rest) <= 1:
+        chains[u] = (dots, rest[0] if rest else None)
+        for s in u.src:
+          if users.get(s, 0) == 1 and s in chains: skip.add(s)
+  return chains, skip
+
+# Fold sums of packed signed dot products into one dp4acc chain.
+def ndot(ctx, x:UOp):
+  if (chain:=ctx.ndot_chains.get(x)) is None: return None
+  dots, rest = chain
+  acc = ctx.r[rest] if rest is not None else nimm(ctx.b, 0, dtypes.int)
+  for a,b in dots: acc = nalu(ctx.b, 'sdot_4x8_iadd', ctx.r[a], ctx.r[b], acc)
+  return acc
+
+def _nsubgroup_max(ctx, f:UOp, v:UOp):
+  if not (f.arg.fmt and f.arg.code == 'sub_group_reduce_max({0})' and v.dtype == dtypes.float and v._shape == ()): return None
+  return nsubgroup_max(ctx.b, ctx.r[v])
 
 class IR3Renderer(NIRRenderer):
+  @property
+  def _a8xx(self): return self.target.arch.startswith("a8")
+
+  def render(self, uops:list[UOp]):
+    if not self._a8xx: return super().render(uops)
+    params = [u for u in uops if u.op is Ops.PARAM]
+    slots = {u: i for i, u in enumerate(sorted(params, key=lambda u: u.arg.slot))}
+    layout, offset = [], 0
+    for u in params:
+      if is_image_shape(u._shape): continue
+      size = u.element_size() if u.addrspace is AddrSpace.ALU else 8
+      offset = round_up(offset, size)
+      layout.append((slots[u], offset, size))
+      offset += size
+    writes = {slots[b] for u in uops if u.op is Ops.STORE and (b:=u.src[0].buf_uop) in slots}
+    return json.dumps({'params':layout, 'writes':sorted(writes), 'nir':super().render(uops)}, separators=(',', ':'))
+
   def nload_img(ctx,img,idx_y,idx_x):
-    ctx.texs.add(img)
-    return _nload_img(ctx.b, ctx.r[img], ctx.r[idx_y], ctx.r[idx_x], img.dtype)
+    # IR3 may use the texture cache only for read-only images. An image that is also written must use the coherent UAV load path.
+    access = 0 if img in ctx.writable_images else mesa.ACCESS_CAN_REORDER
+    if access: ctx.texs.add(img)
+    return _nload_img(ctx.b, ctx.r[img], ctx.r[idx_y], ctx.r[idx_x], img.dtype, access)
 
   def_rewrite = PatternMatcher([
+    (UPat((Ops.ADD, Ops.CALL), dtypes.int, name="x"), ndot),
+    (UPat(Ops.CALL, dtypes.float, src=(UPat(Ops.NATIVE, name="f"), UPat.var("v"))), _nsubgroup_max),
     (UPat(Ops.STORE, src=(UPat.var('img').index(UPat.var('idx_y'), UPat.var('idx_x')), UPat.var("val")), allow_any_len=True),
      lambda ctx,img,idx_y,idx_x,val: nstore_img(ctx.b, ctx.r[img], ctx.r[idx_y], ctx.r[idx_x], ctx.r[val], val.dtype)),
     (UPat(Ops.LOAD, src=(UPat.var('img').index(UPat.var('idx_y'), UPat.var('idx_x')), UPat.var("alt"), UPat.var("gate"))),
@@ -293,24 +373,30 @@ class IR3Renderer(NIRRenderer):
   _param = LVPRenderer.param
   def _param_img(self, x):
     self.img_idx += 1
-    return nimm(self.b, self.img_idx - 1, dtypes.int)
+    self.img_consts[x] = nimm_instr(self.b, self.img_idx - 1, dtypes.int)
+    return self.img_consts[x].contents._def
 
   def param(self, b, x, sz): return self._param_img(x) if is_image_shape(x._shape) else self._param(b, x, sz)
 
   def prerender(self, uops:list[UOp]):
     super().prerender(uops)
+    self.ndot_chains, self.skip_uops = _ndot_plan(uops)
     self.texs:set[UOp] = set()
+    self.writable_images = _ir3_writable_images(uops) if self._a8xx else set()
+    self.img_consts:dict[UOp, POINTER[mesa.nir_load_const_instr]] = {}
     self.img_idx = 0
+    if self._a8xx: self.b.shader.contents.info.workgroup_size_variable = any(u.op == Ops.SPECIAL and u.arg[0] == 'i' for u in uops)
     self.param_sz = functools.reduce(padded_idx, (u.element_size() if u.addrspace is AddrSpace.ALU else 8
                                                  for u in uops if u.op is Ops.PARAM and not is_image_shape(u._shape)), 0)
 
   def postrender(self, uops:list[UOp]):
     bufs = [u for u in uops if u.op is Ops.PARAM and u.addrspace is not AddrSpace.ALU]
+    if self._a8xx: bufs.sort(key=lambda u: u.arg.slot)
     texs, imgs = itertools.count().__next__, itertools.count().__next__
     for b in filter(lambda b: is_image_shape(b._shape), bufs):
-      nimm_set(self.r[b], texs() if b in self.texs else imgs(), dtypes.int)
+      nimm_set(self.img_consts[b], texs() if not self._a8xx and b in self.texs else imgs(), dtypes.int)
 
     self.b.shader.contents.info.num_ubos = len([u for u in bufs if not is_image_shape(u._shape)])
-    self.b.shader.contents.info.num_images = texs() + imgs()
+    self.b.shader.contents.info.num_images = imgs() + texs()
 
   def supported_dtypes(self): return {d for d in NIRRenderer.supported_dtypes(self) if d != dtypes.double}

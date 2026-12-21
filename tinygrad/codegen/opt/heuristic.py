@@ -45,17 +45,57 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # make a copy so it does not mutate the input
   k = k.copy()
+  qcom_a8_image = IMAGE == 1 and k.ren.target.device == "QCOM" and k.ren.target.arch.startswith("a8")
+  qcom_a830 = k.ren.target.device == "QCOM" and "chip_id=0x44050001" in k.ren.target.arch
+  qcom_locals = not getenv("NOLOCALS")
+  image_slots: set[int] = set()
 
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:
-    for buf_index,buf in enumerate(k.bufs):
+    image_upcasts, image_unrolls = 0, 0
+    reduce_rngs = {k.rngs[a] for a in k.axes_of(reduce=True)} if qcom_a8_image else set()
+    buf_order = sorted(range(len(k.bufs)), key=lambda i: not any(r in k.bufs[i].src[1].backward_slice for r in reduce_rngs)) \
+      if qcom_a8_image else range(len(k.bufs))
+    for buf_index in buf_order:
+      buf = k.bufs[buf_index]
       if image_valid_dims(buf.src[0].dtype, buf.src[0].max_numel(), k.ren.target.arch):
-        idx = k.bufs[buf_index].src[1]
+        idx = buf.src[1]
         # IMAGE upcasts require one validity shared by all four unit-stride lanes so memory_coalescing can combine them into one vector read.
         unit_stride_axes_mul_4 = [k.rngs.index(c) for c in idx.get_idx().split_uop(Ops.ADD) if
-          c.op is Ops.RANGE and (c.vmax+1)%4 == 0 and c not in idx.get_valid().backward_slice]
-        if unit_stride_axes_mul_4 and (axis:=unit_stride_axes_mul_4[0]) in k.upcastable_dims(reduce=None):
-          k.apply_opt(Opt(OptOps.SPLIT, axis, (4, AxisType.UPCAST)))
+          c.op is Ops.RANGE and (c.vmax+1)%4 == 0 and (qcom_a8_image or c not in idx.get_valid().backward_slice)]
+        if unit_stride_axes_mul_4:
+          axis = unit_stride_axes_mul_4[0]
+          if axis in k.upcastable_dims(reduce=False) and (not qcom_a8_image or image_upcasts < 1):
+            amount = 16 if qcom_a8_image and k.full_shape[axis] % 16 == 0 else 4
+            k.apply_opt(Opt(OptOps.SPLIT, axis, (amount, AxisType.UPCAST)))
+            image_slots.add(buf.src[0].arg.slot)
+            image_upcasts += 1
+          elif axis in k.upcastable_dims(reduce=True) and (not qcom_a8_image or image_unrolls < 1):
+            k.apply_opt(Opt(OptOps.SPLIT, axis, (4, AxisType.UPCAST)))
+            image_slots.add(buf.src[0].arg.slot)
+            image_unrolls += 1
+  qcom_a8_selected = qcom_a8_image and bool(image_slots)
+
+  # gen8 GEMM register tiling (measured on A830)
+  if (qcom_a830 and qcom_locals and \
+      not k.group_for_reduces and not image_slots and k.reduceop is not None and k.reduceop.arg[0] is Ops.ADD and \
+      len(raxes:=k.axes_of(reduce=True)) == 1 and len(gaxes:=[i for i in range(k.shape_len) if i not in raxes]) == 2 and \
+      (mulop:=k.reduceop.src[0].src[0] if k.reduceop.src[0].op is Ops.CAST else k.reduceop.src[0]).op is Ops.MUL and \
+      all(s.op is Ops.INDEX or (s.op is Ops.CAST and s.src[0].op is Ops.INDEX) for s in mulop.src)):
+    acc_half, mul_half = k.reduceop.dtype.itemsize == 2, mulop.dtype.itemsize == 2
+    u0, u1, ur = (8, 8, 4) if acc_half else ((4, 8, 4) if mul_half else (4, 4, 4))
+    g0, g1 = gaxes
+    if k.full_shape[g0] % (u0 * 2) == 0 and k.full_shape[g1] % (u1 * 32) == 0 and k.full_shape[raxes[0]] % ur == 0:
+      tk = k.copy()
+      try:
+        tk.apply_opt(Opt(OptOps.SPLIT, g0, (u0, AxisType.UPCAST)))
+        tk.apply_opt(Opt(OptOps.SPLIT, g1, (u1, AxisType.UPCAST)))
+        tk.apply_opt(Opt(OptOps.SPLIT, tk.upcastable_dims(reduce=True)[0], (ur, AxisType.UPCAST)))
+        l0, l1 = tk.rngs[g0], tk.rngs[g1]
+        tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(l0), (2, AxisType.LOCAL)))
+        tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(l1), (32, AxisType.LOCAL)))
+        return tk
+      except KernelOptError: pass
 
   # should use matvec - TODO: adjust/tune based on the wide vs tall/large vs small mat
   MV_BLOCKSIZE, MV_THREADS_PER_ROW, MV_ROWS_PER_THREAD = getenv("MV_BLOCKSIZE", 4), getenv("MV_THREADS_PER_ROW", 8), getenv("MV_ROWS_PER_THREAD", 4)
@@ -100,7 +140,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     if k.full_shape[axis] <= 7 and is_masked and prod(k.full_shape[j] for j in to_upcast) * k.full_shape[axis] <= 7 * 7:
       # upcasting a masked global axis moves that range out of the launch grid into each work-item
       # under IMAGE, skip the upcast unless enough global work-items remain after it to hide memory latency
-      if IMAGE and k.axis_types[axis] is AxisType.GLOBAL:
+      if IMAGE and (not qcom_a8_image or qcom_a8_selected) and k.axis_types[axis] is AxisType.GLOBAL:
         global_upcast = prod(k.full_shape[i] for i in to_upcast if k.axis_types[i] is AxisType.GLOBAL) * k.full_shape[axis]
         global_items_after = prod(k.full_shape[i] for i in k.axes_of(AxisType.GLOBAL)) // global_upcast
         if resolve(global_items_after < getenv("OCCUPANCY_FLOOR", 4096), False): continue
@@ -157,18 +197,21 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   if k.ren.has_local:
     if k.ren.target.device == "QCOM":
-      # for openpilot: use 32..128 threads per workgroup, at most 8 on the innermost axis
-      # apply innermost global axes first so the leading hardware local dims hold the trailing global axes, like gidx
-      workgroup = 1
-      opts: list[tuple[int, int]] = []
-      for axis in [a for a in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False) if k.rngs[a].src[0].op is Ops.CONST][-3:][::-1]:
-        if (sz:=max(x for x in range(1, min(int(k.full_shape[axis]), 128 // workgroup if opts else 8) + 1) if int(k.full_shape[axis]) % x == 0)) > 1:
-          opts.append((axis, sz))
-          workgroup *= sz
-      if opts and workgroup < 32:  # fill at least one wave: grow the innermost local as much as possible
-        axis, sz = opts[0]
-        opts[0] = axis, max(x for x in range(1, min(int(k.full_shape[axis]), 128 * sz // workgroup) + 1) if int(k.full_shape[axis]) % x == 0)
-      for axis, sz in opts: k.apply_opt(Opt(OptOps.SPLIT, axis, (sz, AxisType.LOCAL)))
+      if qcom_locals:
+        # for openpilot: use 32..128 threads per workgroup, at most 8 on the innermost axis
+        # apply innermost global axes first so the leading hardware local dims hold the trailing global axes, like gidx
+        workgroup = 1
+        opts: list[tuple[UOp, int]] = []
+        for axis in [a for a in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False) if k.rngs[a].src[0].op is Ops.CONST][-3:][::-1]:
+          limit = 128 // workgroup if opts else 8
+          if (sz:=max(x for x in range(1, min(int(k.full_shape[axis]), limit) + 1) if int(k.full_shape[axis]) % x == 0)) > 1:
+            opts.append((k.rngs[axis], sz))
+            workgroup *= sz
+        if opts and workgroup < 32:  # fill at least one wave: grow the innermost local as much as possible
+          rng, sz = opts[0]
+          dim = int(k.full_shape[k.rngs.index(rng)])
+          opts[0] = rng, max(x for x in range(1, min(dim, 128 * sz // workgroup) + 1) if dim % x == 0)
+        for rng, sz in opts: k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (sz, AxisType.LOCAL)))
     else:
       # prioritize making expand axes local
       local_axis_ranking = [(any(k.rngs[axis] not in b.src[1].get_idx().backward_slice for b in k.bufs), axis) \

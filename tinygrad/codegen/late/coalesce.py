@@ -4,7 +4,7 @@ from dataclasses import replace
 from tinygrad.dtype import dtypes, AddrSpace, Invalid, DType
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat, GroupOp, graph_rewrite
 from tinygrad.uop.symbolic import uop_given_valid, parse_valid, invalid_gate, sym
-from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape
+from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape, round_up
 from tinygrad.renderer import Renderer
 
 # ***** image load valid simplification *****
@@ -66,12 +66,17 @@ indexing_simplify = PatternMatcher([
 
 # get list of (height, width) that do not require pitch padding
 def image_valid_dims(base:DType, size:int, arch:str) -> list[tuple[int,int]]:
-  if (ALIGN:=next((int(p.split('=')[1]) for p in arch.split(',') if p.startswith("IMAGE_PITCH_ALIGNMENT=")), 0)) == 0: return []
+  qcom_align = next((int(p.split('=')[1]) for p in arch.split(',') if p.startswith("QCOM_IMAGE_PITCH_ALIGNMENT=")), 0)
+  if (ALIGN:=qcom_align or next((int(p.split('=')[1]) for p in arch.split(',') if p.startswith("IMAGE_PITCH_ALIGNMENT=")), 0)) == 0: return []
   MAXW, pxls = 16384, size // 4
-  if base not in (dtypes.half, dtypes.float) or size > 4*MAXW*MAXW: return []
+  if base not in (dtypes.half, dtypes.float) or size > 4*MAXW*MAXW or (qcom_align and size % 4): return []
   # height=1 images just need to abide by alignment requirements in bytes, not pixels!
-  if size % (ALIGN * 4) != 0: return [] if (base.itemsize * size) % (64 if OSX else ALIGN) != 0 or pxls > MAXW else [(1, pxls)]
-  return [(pxls//ALIGN//k, ALIGN*k) for k in range(ceildiv(pxls//ALIGN, MAXW), min(pxls//ALIGN, MAXW//ALIGN)+1) if (pxls//ALIGN)%k == 0]
+  if size % (ALIGN * 4) != 0: dims = [] if (base.itemsize * size) % (64 if OSX else ALIGN) != 0 or pxls > MAXW else [(1, pxls)]
+  else: dims = [(pxls//ALIGN//k, ALIGN*k) for k in range(ceildiv(pxls//ALIGN, MAXW), min(pxls//ALIGN, MAXW//ALIGN)+1) if (pxls//ALIGN)%k == 0]
+  if qcom_align:
+    alloc_size = round_up(size * base.itemsize, 0x1000)
+    dims = [(h,w) for h,w in dims if w % ALIGN == 0 and w * 4 * base.itemsize * round_up(h, 4) <= alloc_size]
+  return dims
 
 def transform_to_image(ctx, buf:UOp, x:UOp) -> UOp|None:
   shapes, ren, read_write = ctx
@@ -103,6 +108,18 @@ def store_image(x:UOp, d:UOp) -> UOp:
 pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.SHRINK, src=(UPat(Ops.PARAM, name="buf"), UPat(name="x"), UPat(arg=4))), transform_to_image),
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
+  (UPat(Ops.LOAD, dtypes.float, name="x").cast(dtypes.half).cast(dtypes.float),
+   lambda x: x if (buf:=x.src[0].buf_uop).dtype == dtypes.half and is_image_shape(buf._shape) else None),
+  (UPat(Ops.WHERE, src=(UPat(name="c"), UPat(name="a", dtype=dtypes.float), UPat(name="b", dtype=dtypes.half))),
+   lambda c,a,b: c.where(a, b.cast(dtypes.float))),
+  (UPat(Ops.WHERE, src=(UPat(name="c"), UPat(name="a", dtype=dtypes.half), UPat(name="b", dtype=dtypes.float))),
+   lambda c,a,b: c.where(a.cast(dtypes.float), b)),
+  (UPat(GroupOp.Binary, src=(UPat(name="a", dtype=dtypes.float), UPat(name="b", dtype=dtypes.half)), name="u"),
+   lambda u,a,b: u.replace(src=(a, b.cast(dtypes.float)))),
+  (UPat(GroupOp.Binary, src=(UPat(name="a", dtype=dtypes.half), UPat(name="b", dtype=dtypes.float)), name="u"),
+   lambda u,a,b: u.replace(src=(a.cast(dtypes.float), b))),
+  (UPat((Ops.INDEX, Ops.SHRINK), dtype=dtypes.half, name="x").store(UPat(name="d", dtype=dtypes.float)),
+   lambda x,d: x.store(d.cast(dtypes.half))),
 ])
 
 def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
